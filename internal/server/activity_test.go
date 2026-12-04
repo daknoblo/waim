@@ -116,7 +116,8 @@ func TestActivityWaitingSetupAndIdleLocalization(t *testing.T) {
 					t.Fatal("configured idle activities must all be green before their first run")
 				}
 			}
-			if strings.Count(w.Body.String(), s.catalog.For(locale).T(key)) != 3 || strings.Contains(w.Body.String(), "aria-valuenow") {
+			status := `<span class="activity-status">` + s.catalog.For(locale).T(key) + `</span>`
+			if strings.Count(w.Body.String(), status) != 3 || strings.Contains(w.Body.String(), "aria-valuenow") {
 				t.Fatalf("bad %s idle/setup state: %s", locale, w.Body.String())
 			}
 			if strings.Count(w.Body.String(), `class="activity-ring"`) != 3 || strings.Count(w.Body.String(), `>`+s.catalog.For(locale).T("activity.ringIdle")+`<`) != 3 {
