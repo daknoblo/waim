@@ -11,7 +11,9 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/daknoblo/waim/internal/httpx"
@@ -55,11 +57,84 @@ type chatMessage struct {
 	Content string `json:"content"`
 }
 
+// chatRequest omits temperature and token limits unless they are set: reasoning
+// models reject a custom temperature and the legacy max_tokens field.
 type chatRequest struct {
-	Model       string        `json:"model,omitempty"`
-	Messages    []chatMessage `json:"messages"`
-	Temperature float64       `json:"temperature"`
-	MaxTokens   int           `json:"max_tokens,omitempty"`
+	Model               string        `json:"model,omitempty"`
+	Messages            []chatMessage `json:"messages"`
+	Temperature         *float64      `json:"temperature,omitempty"`
+	MaxTokens           int           `json:"max_tokens,omitempty"`
+	MaxCompletionTokens int           `json:"max_completion_tokens,omitempty"`
+}
+
+// pingCompletionTokens is small enough to stay cheap, but leaves reasoning
+// models room to finish; with a budget of 1 they can spend it all on reasoning
+// and some deployments reject such a tiny limit.
+const pingCompletionTokens = 32
+
+// Reasoning models (o-series, GPT-5 and newer) only accept their default
+// temperature and answer a custom one with HTTP 400. Known names skip the
+// parameter up front; any other model that rejects it is remembered here so
+// later calls skip it too. The cache is package level because the client is
+// rebuilt from settings for every request.
+var (
+	reasoningModelRe = regexp.MustCompile(`(^|[/:])(o\d|gpt-[5-9](\.|-|$))`)
+
+	noTemperatureMu sync.RWMutex
+	noTemperature   = map[string]bool{}
+)
+
+func (c *Client) sendsTemperature() bool {
+	m := strings.ToLower(c.model)
+	if reasoningModelRe.MatchString(m) {
+		return false
+	}
+	noTemperatureMu.RLock()
+	defer noTemperatureMu.RUnlock()
+	return !noTemperature[m]
+}
+
+func (c *Client) markRejectsTemperature() {
+	noTemperatureMu.Lock()
+	defer noTemperatureMu.Unlock()
+	noTemperature[strings.ToLower(c.model)] = true
+}
+
+// rejectedParam reports whether a 400 response complains that the given
+// request parameter is unsupported, e.g. "Unsupported value: 'temperature' does
+// not support 0.7 with this model. Only the default (1) value is supported."
+func rejectedParam(status int, body []byte, param string) bool {
+	if status != http.StatusBadRequest {
+		return false
+	}
+	lower := strings.ToLower(string(body))
+	if !strings.Contains(lower, param) {
+		return false
+	}
+	return strings.Contains(lower, "unsupported") || strings.Contains(lower, "not supported")
+}
+
+// post sends one chat request and returns the status and (bounded) body.
+func (c *Client) post(ctx context.Context, body chatRequest) (int, []byte, error) {
+	buf, err := json.Marshal(body)
+	if err != nil {
+		return 0, nil, fmt.Errorf("ai: marshal request: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(buf))
+	if err != nil {
+		return 0, nil, fmt.Errorf("ai: build request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("api-key", c.apiKey)                 // Azure style
+	req.Header.Set("Authorization", "Bearer "+c.apiKey) // OpenAI style (harmless if ignored)
+
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return 0, nil, fmt.Errorf("ai: request: %w", httpx.SanitizeError(err))
+	}
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	return resp.StatusCode, data, nil
 }
 
 type chatResponse struct {
@@ -82,35 +157,30 @@ func (c *Client) Suggest(ctx context.Context, userPrompt string) ([]Suggestion, 
 			{Role: "system", Content: systemPrompt},
 			{Role: "user", Content: userPrompt},
 		},
-		Temperature: 0.7,
 	}
-	buf, err := json.Marshal(reqBody)
+	if c.sendsTemperature() {
+		t := 0.7
+		reqBody.Temperature = &t
+	}
+	status, body, err := c.post(ctx, reqBody)
 	if err != nil {
-		return nil, fmt.Errorf("ai: marshal request: %w", err)
+		return nil, err
 	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(buf))
-	if err != nil {
-		return nil, fmt.Errorf("ai: build request: %w", err)
+	if reqBody.Temperature != nil && rejectedParam(status, body, "temperature") {
+		c.markRejectsTemperature()
+		slog.Info("ai: model rejects a custom temperature, retrying with its default", "model", c.model)
+		reqBody.Temperature = nil
+		if status, body, err = c.post(ctx, reqBody); err != nil {
+			return nil, err
+		}
 	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("api-key", c.apiKey)                 // Azure style
-	req.Header.Set("Authorization", "Bearer "+c.apiKey) // OpenAI style (harmless if ignored)
-
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("ai: request: %w", httpx.SanitizeError(err))
-	}
-	defer resp.Body.Close()
-
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	if status < 200 || status >= 300 {
 		// The endpoint is user-configurable, so the body stays out of the error
 		// to avoid reflecting a megabyte of an arbitrary host's response into
 		// the suggestions page.
 		slog.Debug("ai: endpoint returned an error",
-			"status", resp.StatusCode, "body", truncate(strings.TrimSpace(string(body)), 512))
-		return nil, fmt.Errorf("ai: endpoint returned %d", resp.StatusCode)
+			"status", status, "body", truncate(strings.TrimSpace(string(body)), 512))
+		return nil, fmt.Errorf("ai: endpoint returned %d", status)
 	}
 
 	var cr chatResponse
@@ -145,9 +215,10 @@ func parseSuggestions(content string) ([]Suggestion, error) {
 }
 
 // Ping verifies that the endpoint is reachable and the credentials are
-// accepted, using the smallest request the chat API allows: a one-word prompt
-// capped at a single response token. It costs a fraction of a cent rather than
-// a full suggestion round, so the settings page can check it automatically.
+// accepted, using a minimal request: a one-word prompt with a small completion
+// limit that still suffices for reasoning models. It costs a fraction of a cent
+// rather than a full suggestion round, so the settings page can check it
+// automatically.
 //
 // Only transport and authentication matter here; whatever the model answers is
 // discarded. A model that refuses to answer still proves the endpoint works.
@@ -155,39 +226,30 @@ func (c *Client) Ping(ctx context.Context) error {
 	if c.endpoint == "" || c.apiKey == "" {
 		return fmt.Errorf("ai: endpoint or api key not configured")
 	}
-	buf, err := json.Marshal(chatRequest{
-		Model:     c.model,
-		Messages:  []chatMessage{{Role: "user", Content: "ping"}},
-		MaxTokens: 1,
-	})
-	if err != nil {
-		return fmt.Errorf("ai: marshal request: %w", err)
-	}
-
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(buf))
-	if err != nil {
-		return fmt.Errorf("ai: build request: %w", err)
+	ping := chatRequest{
+		Model:               c.model,
+		Messages:            []chatMessage{{Role: "user", Content: "ping"}},
+		MaxCompletionTokens: pingCompletionTokens,
 	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("api-key", c.apiKey)
-	req.Header.Set("Authorization", "Bearer "+c.apiKey)
-
-	resp, err := c.http.Do(req)
+	status, body, err := c.post(ctx, ping)
 	if err != nil {
-		return fmt.Errorf("ai: request: %w", httpx.SanitizeError(err))
+		return err
 	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	// Older Azure API versions only know max_tokens.
+	if rejectedParam(status, body, "max_completion_tokens") {
+		ping.MaxCompletionTokens, ping.MaxTokens = 0, pingCompletionTokens
+		if status, body, err = c.post(ctx, ping); err != nil {
+			return err
+		}
+	}
+	if status < 200 || status >= 300 {
 		slog.Debug("ai: ping returned an error",
-			"status", resp.StatusCode, "body", truncate(strings.TrimSpace(string(body)), 512))
-		return fmt.Errorf("ai: endpoint returned %d", resp.StatusCode)
+			"status", status, "body", truncate(strings.TrimSpace(string(body)), 512))
+		return fmt.Errorf("ai: endpoint returned %d", status)
 	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
 	return nil
 }
 
