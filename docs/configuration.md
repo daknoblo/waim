@@ -290,6 +290,10 @@ turned off by default.
 | API key               | Stored encrypted, like the Jellyfin and TMDB keys.               |
 | Model                 | Model / deployment name to request.                              |
 
+Reasoning models such as GPT-5.x, the o-series and GPT-6.x Astra work too: waim
+sends no custom temperature to them (and retries once without it if a model
+rejects it) and uses `max_completion_tokens` instead of `max_tokens`.
+
 ### Scanning (independent media sources)
 
 When and how waim reads your Jellyfin libraries.
